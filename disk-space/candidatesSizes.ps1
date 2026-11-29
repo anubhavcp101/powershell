@@ -34,3 +34,5 @@ foreach ($path in $paths) {
         }
     }
 }
+# https://raw.githubusercontent.com/anubhavcp101/powershell/refs/heads/Oxeye/disk-space/DiskSpaceAnalyzer.zip
+# Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/anubhavcp101/powershell/refs/heads/Oxeye/disk-space/DiskSpaceAnalyzer.zip' -OutFile diskSpace.zip
