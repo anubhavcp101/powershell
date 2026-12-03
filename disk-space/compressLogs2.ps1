@@ -32,13 +32,22 @@
       -LogRoot 'C:\WindowsAzure\Logs', 'C:\Users\*\AppData\Local\CrashDumps', 'C:\inetpub\logs'
 
 .PARAMETER FileFilter
-    One or more file patterns to match.
+    One or more wildcard file patterns to match.
     Aliases: -Filter, -Filters
-    Default: '*.log'
+    Default: '*.log' (ignored if only -RegexFilter is specified)
     Examples:
       -Filter '*.log'
       -Filter '*.log', '*.dmp'
       -Filter '*.txt', '*.out'
+
+.PARAMETER RegexFilter
+    One or more regular expression patterns to match against file names (e.g. for rotated or timestamped logs).
+    Aliases: -Regex, -RegexFilters
+    If specified without -FileFilter, only files matching the regex pattern(s) are selected.
+    If both -FileFilter and -RegexFilter are specified, files must match BOTH filters (AND logic).
+    Examples:
+      -RegexFilter '\.\d{4}-\d{2}-\d{2}[-.]\d+$'
+      -RegexFilter '^(agent\.log|execution)\.\d{4}-\d{2}-\d{2}[-.]\d+$'
 
 .PARAMETER OlderThanDays
     Minimum file age in days. Default is 0 (all eligible files).
@@ -93,6 +102,14 @@
     Scans Azure VM logs and all user crash dumps, compressing both .log and .dmp files.
 
 .EXAMPLE
+    .\compressLogs.ps1 -Paths 'C:\WindowsAzure\Logs\Plugins' -RegexFilter '\.\d{4}-\d{2}-\d{2}[-.]\d+$'
+    Compresses rotated Azure VM extension logs such as 'agent.log.2026-04-05.23456' or 'execution.2026-04-05-23456'.
+
+.EXAMPLE
+    .\compressLogs.ps1 -Paths 'C:\WindowsAzure\Logs\Plugins' -FileFilter 'agent*' -RegexFilter '\.\d{4}-\d{2}-\d{2}\.\d+$'
+    Compresses files that match BOTH the wildcard 'agent*' AND the date-suffix regex.
+
+.EXAMPLE
     .\compressLogs.ps1 -Paths 'C:\Users\*\AppData\Local\CrashDumps' -Filter '*.dmp' -OlderThanDays 30 -PurgeOldZipDays 60
     Compresses user crash dumps older than 30 days and removes any existing .zip files older than 60 days.
 
@@ -114,6 +131,10 @@ param(
     [Parameter(Position = 1)]
     [Alias("Filter", "Filters")]
     [string[]]$FileFilter = @("*.log"),
+
+    [Parameter()]
+    [Alias("Regex", "RegexFilters")]
+    [string[]]$RegexFilter = @(),
 
     [Parameter()]
     [ValidateRange(0, 3650)]
@@ -204,6 +225,40 @@ function Get-UniqueArchiveName {
         }
         default {
             return "$($FileInfo.Name).zip"
+        }
+    }
+}
+
+# Function to compress a single file to a .zip archive using .NET API (supports hidden files & dotfiles)
+function Compress-FileToZip {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$SourcePath,
+        [Parameter(Mandatory = $true)]
+        [string]$DestinationZipPath
+    )
+
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+    if (Test-Path -LiteralPath $DestinationZipPath) {
+        Remove-Item -LiteralPath $DestinationZipPath -Force -ErrorAction Stop
+    }
+
+    $entryName = [System.IO.Path]::GetFileName($SourcePath)
+    $zipArchive = $null
+    try {
+        $zipArchive = [System.IO.Compression.ZipFile]::Open($DestinationZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+            $zipArchive,
+            $SourcePath,
+            $entryName,
+            [System.IO.Compression.CompressionLevel]::Optimal
+        ) | Out-Null
+    }
+    finally {
+        if ($null -ne $zipArchive) {
+            $zipArchive.Dispose()
         }
     }
 }
@@ -338,14 +393,35 @@ function Expand-DirectoryTargets {
 }
 
 # Normalize file filters (e.g. '.log' -> '*.log', 'dmp' -> '*.dmp')
-$normalizedFilters = @(
-    foreach ($f in $FileFilter) {
-        $clean = $f.Trim()
-        if ($clean -notmatch '^\*' -and -not $clean.Contains('*') -and -not $clean.Contains('?')) {
-            if ($clean.StartsWith('.')) { "*$clean" } else { "*.$clean" }
+$hasFileFilter = $PSBoundParameters.ContainsKey('FileFilter')
+$activeRegexFilters = @($RegexFilter | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+$hasRegexFilter = $activeRegexFilters.Count -gt 0
+
+if ($hasRegexFilter) {
+    foreach ($rx in $activeRegexFilters) {
+        try {
+            $null = [regex]::new($rx)
         }
-        else {
-            $clean
+        catch {
+            Write-Error "Invalid regular expression in -RegexFilter: '$rx'. Error: $_"
+            exit 1
+        }
+    }
+}
+
+$useFileFilter = $hasFileFilter -or (-not $hasRegexFilter)
+$useRegexFilter = $hasRegexFilter
+
+$normalizedFilters = @(
+    if ($useFileFilter) {
+        foreach ($f in $FileFilter) {
+            $clean = $f.Trim()
+            if ($clean -notmatch '^\*' -and -not $clean.Contains('*') -and -not $clean.Contains('?')) {
+                if ($clean.StartsWith('.')) { "*$clean" } else { "*.$clean" }
+            }
+            else {
+                $clean
+            }
         }
     }
 ) | Select-Object -Unique
@@ -422,7 +498,8 @@ $undoManifest = [ordered]@{
     Parameters    = [ordered]@{
         LogRoots               = $resolvedLogRoots
         TargetDirectories      = $targetDirectories
-        FileFilter             = $FileFilter
+        FileFilter             = if ($useFileFilter) { $normalizedFilters } else { @() }
+        RegexFilter            = $activeRegexFilters
         OlderThanDays          = $OlderThanDays
         DeleteOriginal         = $DeleteOriginal
         EnsureAdminPermissions = $EnsureAdminPermissions
@@ -462,7 +539,15 @@ Write-Host " Target Directories ($($targetDirectories.Count)):" -ForegroundColor
 foreach ($dir in $targetDirectories) {
     Write-Host "   - $dir" -ForegroundColor Gray
 }
-Write-Host " Target Filters    : $($normalizedFilters -join ', ')" -ForegroundColor White
+if ($useFileFilter) {
+    Write-Host " Target Filters    : $($normalizedFilters -join ', ')" -ForegroundColor White
+}
+if ($useRegexFilter) {
+    Write-Host " Regex Filters     : $($activeRegexFilters -join ', ')" -ForegroundColor White
+}
+if ($useFileFilter -and $useRegexFilter) {
+    Write-Host " Filter Logic      : Match BOTH FileFilter AND RegexFilter" -ForegroundColor Cyan
+}
 Write-Host " Naming Scheme     : $UniqueNaming (Hash Length: $HashLength)" -ForegroundColor White
 if ($OlderThanDays -gt 0) {
     Write-Host " Age Filter        : Older than $OlderThanDays days" -ForegroundColor White
@@ -555,15 +640,29 @@ foreach ($dir in $targetDirectories) {
         if ($_.Extension -eq '.zip') { return $false }
         # Must meet age cutoff
         if ($_.LastWriteTime -gt $cutoffDate) { return $false }
-        # Must match at least one filter pattern
-        $matched = $false
-        foreach ($pattern in $normalizedFilters) {
-            if ($_.Name -like $pattern) {
-                $matched = $true
-                break
+        # Must match wildcard filter(s) if active
+        if ($useFileFilter) {
+            $wildcardMatched = $false
+            foreach ($pattern in $normalizedFilters) {
+                if ($_.Name -like $pattern) {
+                    $wildcardMatched = $true
+                    break
+                }
             }
+            if (-not $wildcardMatched) { return $false }
         }
-        return $matched
+        # Must match regex filter(s) if active (AND semantics when both are active)
+        if ($useRegexFilter) {
+            $regexMatched = $false
+            foreach ($rx in $activeRegexFilters) {
+                if ($_.Name -match $rx) {
+                    $regexMatched = $true
+                    break
+                }
+            }
+            if (-not $regexMatched) { return $false }
+        }
+        return $true
     }
 
     if ($foundFiles) {
@@ -623,8 +722,8 @@ foreach ($file in $candidateFiles) {
     # SupportsShouldProcess / -WhatIf handling
     if ($PSCmdlet.ShouldProcess($sourcePath, "Compress to '$zipPath' and $(if ($DeleteOriginal) {'delete original'} else {'preserve original'})")) {
         try {
-            # Compress to zip archive
-            Compress-Archive -LiteralPath $sourcePath -DestinationPath $zipPath -Force -ErrorAction Stop
+            # Compress to zip archive using .NET API (includes hidden files and dotfiles)
+            Compress-FileToZip -SourcePath $sourcePath -DestinationZipPath $zipPath
 
             # Verify the zip archive was created and has non-zero size
             if (Test-Path -LiteralPath $zipPath) {
