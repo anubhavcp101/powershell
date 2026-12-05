@@ -198,7 +198,7 @@ function Get-UniqueArchiveName {
         [int]$Length = 9
     )
 
-    $baseName = $FileInfo.BaseName
+    $baseName = $FileInfo.Name.ToString().Replace('.', '_')
     $timestamp = $FileInfo.LastWriteTime.ToString("yyyyMMdd_HHmmss")
 
     switch ($Mode) {
