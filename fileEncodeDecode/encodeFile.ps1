@@ -18,28 +18,29 @@
 .PARAMETER OutputDirectory
     Directory where output files will be written. Defaults to the directory of InputFile.
 
+.PARAMETER OutputPrefix
+    filename prefix for output files. Defaults to a random 'data_<8hex>' prefix
+    so the original filename is never exposed.
+
 .PARAMETER MaxPartSizeMB
-    Maximum size of each Base64 output part file in MB. Default is 500 MB.
-    Set to 0 to write a single unsplit .b64 file. Cannot be combined with -Parts.
+    Maximum size of each output part file in MB. Default is 500 MB.
+    Set to 0 to write a single unsplit .dat file. Cannot be combined with -Parts.
 
 .PARAMETER Parts
     Split the output into this many parts regardless of file size (useful for testing or fixed part counts).
     Cannot be combined with -MaxPartSizeMB.
 
 .PARAMETER WriteManifest
-    If specified, writes an optional .b64.meta.json manifest file alongside the parts.
+    If specified, writes an optional .meta.json manifest file alongside the parts.
 
 .PARAMETER Force
     Overwrite existing output files if they already exist.
 
 .EXAMPLE
-    .\encodeFileBase64.ps1 -InputFile "D:\Backups\large_vm.iso" -MaxPartSizeMB 500
+    .\encodeFileBase64.ps1 -InputFile "D:\Backups\secret.zip" -OutputDirectory "D:\staged" -MaxPartSizeMB 500
 
 .EXAMPLE
-    .\encodeFileBase64.ps1 -InputFile ".\small_test.txt" -Parts 4 -Force
-
-.EXAMPLE
-    .\encodeFileBase64.ps1 -InputFile ".\data.bin" -OutputDirectory ".\encoded" -MaxPartSizeMB 100 -Force
+    .\encodeFileBase64.ps1 -InputFile ".\sample.zip" -OutputDirectory ".\staged" -Parts 4 -Force
 #>
 
 [CmdletBinding(DefaultParameterSetName = 'BySize')]
@@ -49,6 +50,9 @@ param(
 
     [Parameter(Mandatory = $false, Position = 1)]
     [string]$OutputDirectory,
+
+    [Parameter(Mandatory = $false)]
+    [string]$OutputPrefix,
 
     [Parameter(Mandatory = $false, ParameterSetName = 'BySize')]
     [ValidateRange(0, 102400)]
@@ -67,6 +71,46 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if (-not ('FileStreamObfuscator' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+
+public static class FileStreamObfuscator
+{
+    public static void Transform(byte[] buffer, int offset, int count, ulong[] state)
+    {
+        ulong s0 = state[0];
+        ulong s1 = state[1];
+        ulong key = state[2];
+        int keyBytesLeft = (int)state[3];
+
+        int end = offset + count;
+        for (int i = offset; i < end; i++)
+        {
+            if (keyBytesLeft == 0)
+            {
+                ulong x = s0;
+                ulong y = s1;
+                s0 = y;
+                x ^= x << 23;
+                s1 = x ^ y ^ (x >> 17) ^ (y >> 26);
+                key = s1 + y;
+                keyBytesLeft = 8;
+            }
+            buffer[i] ^= (byte)key;
+            key >>= 8;
+            keyBytesLeft--;
+        }
+
+        state[0] = s0;
+        state[1] = s1;
+        state[2] = key;
+        state[3] = (ulong)keyBytesLeft;
+    }
+}
+'@ -Language CSharp
+}
 
 function Read-ExactChunk {
     param(
@@ -98,6 +142,12 @@ else {
         New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
     }
     $OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).ProviderPath
+}
+
+if ([string]::IsNullOrWhiteSpace($OutputPrefix)) {
+    $idBytes = New-Object byte[] 4
+    [System.Security.Cryptography.RandomNumberGenerator]::Fill($idBytes)
+    $OutputPrefix = "data_" + ([System.BitConverter]::ToString($idBytes)).Replace('-', '').ToLowerInvariant()
 }
 
 $fileName = $inputInfo.Name
@@ -142,6 +192,19 @@ $rawBuffer = New-Object byte[] $rawChunkSize
 $asciiEncoding = [System.Text.Encoding]::ASCII
 $sha256 = [System.Security.Cryptography.SHA256]::Create()
 
+# Generate 24-byte random seed/header (multiple of 3 bytes -> 32 Base64 chars with no '=' padding)
+$headerBytes = New-Object byte[] 24
+[System.Security.Cryptography.RandomNumberGenerator]::Fill($headerBytes)
+[uint64[]]$cipherState = @(
+    [System.BitConverter]::ToUInt64($headerBytes, 0),
+    [System.BitConverter]::ToUInt64($headerBytes, 8),
+    0UL,
+    0UL
+)
+if ($cipherState[0] -eq 0 -and $cipherState[1] -eq 0) {
+    $cipherState[0] = 1
+}
+
 $partNumber = 1
 $currentPartBytes = 0L
 $totalB64BytesWritten = 0L
@@ -157,10 +220,10 @@ function Open-PartStream {
     param([int]$PartIndex)
 
     if ($splitEnabled) {
-        $partName = "{0}.part{1:D4}.b64" -f $fileName, $PartIndex
+        $partName = "{0}_{1:D4}.dat" -f $OutputPrefix, $PartIndex
     }
     else {
-        $partName = "{0}.b64" -f $fileName
+        $partName = "{0}.dat" -f $OutputPrefix
     }
 
     $partPath = Join-Path -Path $OutputDirectory -ChildPath $partName
@@ -190,6 +253,12 @@ try {
 
     $outStream = Open-PartStream -PartIndex $partNumber
 
+    # Write 24-byte random header (32 Base64 chars) first so no file signature is ever exposed
+    $headerB64 = $asciiEncoding.GetBytes([System.Convert]::ToBase64String($headerBytes))
+    $outStream.Write($headerB64, 0, $headerB64.Length)
+    $currentPartBytes += $headerB64.Length
+    $totalB64BytesWritten += $headerB64.Length
+
     while ($true) {
         $bytesRead = Read-ExactChunk -Stream $inStream -Buffer $rawBuffer
         if ($bytesRead -eq 0) {
@@ -198,6 +267,9 @@ try {
 
         $null = $sha256.TransformBlock($rawBuffer, 0, $bytesRead, $null, 0)
         $totalRawBytesRead += $bytesRead
+
+        # Obscure payload bytes (hides ZIP PK, PDF, EXE, internal filenames, etc.)
+        [FileStreamObfuscator]::Transform($rawBuffer, 0, $bytesRead, $cipherState)
 
         $b64String = [System.Convert]::ToBase64String($rawBuffer, 0, $bytesRead)
         $b64Bytes = $asciiEncoding.GetBytes($b64String)
@@ -222,7 +294,7 @@ try {
             $pct = if ($totalInputBytes -gt 0) { [int](($totalRawBytesRead * 100) / $totalInputBytes) } else { 100 }
             $mbRead = [math]::Round($totalRawBytesRead / 1MB, 2)
             $mbTotal = [math]::Round($totalInputBytes / 1MB, 2)
-            Write-Progress -Activity "Encoding '$fileName' to Base64" -Status "$mbRead MB / $mbTotal MB ($pct%) - Part $partNumber" -PercentComplete $pct
+            Write-Progress -Activity "Encoding & obscuring '$OutputPrefix'" -Status "$mbRead MB / $mbTotal MB ($pct%) - Part $partNumber" -PercentComplete $pct
         }
     }
 
@@ -235,22 +307,22 @@ try {
         $outStream = $null
     }
 
-    Write-Progress -Activity "Encoding '$fileName' to Base64" -Completed
+    Write-Progress -Activity "Encoding & obscuring '$OutputPrefix'" -Completed
 
     $manifestPath = $null
     if ($WriteManifest) {
-        $manifestName = "{0}.b64.meta.json" -f $fileName
+        $manifestName = "{0}.meta.json" -f $OutputPrefix
         $manifestPath = Join-Path -Path $OutputDirectory -ChildPath $manifestName
         if ((Test-Path -LiteralPath $manifestPath) -and (-not $Force)) {
             throw "Manifest file '$manifestPath' already exists. Use -Force to overwrite."
         }
 
         $manifest = [ordered]@{
+            OutputPrefix = $OutputPrefix
             OriginalFileName = $fileName
             OriginalSizeBytes = $totalInputBytes
             SHA256 = $sha256Hex
             TotalBase64Bytes = $totalB64BytesWritten
-            MaxPartSizeMB = $MaxPartSizeMB
             PartCount = $partFiles.Count
             Parts = @($partFiles)
             CreatedUtc = (Get-Date).ToUniversalTime().ToString('o')
@@ -260,10 +332,10 @@ try {
 
     $stopwatch.Stop()
     [PSCustomObject]@{
-        InputFile = $resolvedInput
+        OutputPrefix = $OutputPrefix
         OutputDirectory = $OutputDirectory
         OriginalSizeBytes = $totalInputBytes
-        TotalBase64Bytes = $totalB64BytesWritten
+        TotalEncodedBytes = $totalB64BytesWritten
         PartCount = $partFiles.Count
         Parts = @($partFiles)
         ManifestFile = $manifestPath

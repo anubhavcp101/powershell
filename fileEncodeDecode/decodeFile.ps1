@@ -12,28 +12,30 @@
       - A directory containing a single encoded file's .part*.b64 (or .b64) files
       - Optionally a .b64.meta.json manifest file if one was created
 
+
 .PARAMETER InputPath
-    Path to a .partXXXX.b64 file, a single .b64 file, a directory containing the parts,
-    or an optional .b64.meta.json manifest.
+    Path to a part file, a single .dat file, a directory containing the parts,
+    or an optional .meta.json manifest.
 
 .PARAMETER OutputFile
-    Optional full path for the reconstructed output file.
-    Defaults to the original filename in the input directory (or OutputDirectory if specified).
+    Full path for the reconstructed output file.
+    If omitted, defaults to <Prefix>_restored.bin (or OriginalFileName when a manifest is used)
+    in OutputDirectory (or the input directory).
 
 .PARAMETER OutputDirectory
     Optional directory where the reconstructed file will be saved when OutputFile is not specified.
 
 .PARAMETER SkipHashVerification
-    If specified, skips SHA-256 verification even when a manifest is present.
+    If specified, skips SHA-256 computation/verification.
 
 .PARAMETER Force
     Overwrite OutputFile if it already exists.
 
 .EXAMPLE
-    .\decodeFileBase64.ps1 -InputPath "D:\Backups\large_vm.iso.part0001.b64"
+    .\decodeFileBase64.ps1 -InputPath "D:\staged\data_a1b2c3d4_0001.dat" -OutputFile "D:\restored\secret.zip"
 
 .EXAMPLE
-    .\decodeFileBase64.ps1 -InputPath ".\encoded" -OutputDirectory ".\restored" -Force
+    .\decodeFileBase64.ps1 -InputPath "D:\staged" -OutputFile "D:\restored\secret.zip" -Force
 #>
 
 [CmdletBinding()]
@@ -57,35 +59,75 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+if (-not ('FileStreamObfuscator' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+
+public static class FileStreamObfuscator
+{
+    public static void Transform(byte[] buffer, int offset, int count, ulong[] state)
+    {
+        ulong s0 = state[0];
+        ulong s1 = state[1];
+        ulong key = state[2];
+        int keyBytesLeft = (int)state[3];
+
+        int end = offset + count;
+        for (int i = offset; i < end; i++)
+        {
+            if (keyBytesLeft == 0)
+            {
+                ulong x = s0;
+                ulong y = s1;
+                s0 = y;
+                x ^= x << 23;
+                s1 = x ^ y ^ (x >> 17) ^ (y >> 26);
+                key = s1 + y;
+                keyBytesLeft = 8;
+            }
+            buffer[i] ^= (byte)key;
+            key >>= 8;
+            keyBytesLeft--;
+        }
+
+        state[0] = s0;
+        state[1] = s1;
+        state[2] = key;
+        state[3] = (ulong)keyBytesLeft;
+    }
+}
+'@ -Language CSharp
+}
+
 $resolvedInput = (Resolve-Path -LiteralPath $InputPath).ProviderPath
 $inputItem = Get-Item -LiteralPath $resolvedInput
 
 if ($inputItem.PSIsContainer) {
-    $partCandidates = @(Get-ChildItem -LiteralPath $resolvedInput -File | Where-Object { $_.Name -match '^(?<base>.+)\.part\d+\.b64$' })
+    $partCandidates = @(Get-ChildItem -LiteralPath $resolvedInput -File | Where-Object { $_.Name -match '^(?<prefix>.+)_\d{4,}\.dat$' })
     if ($partCandidates.Count -gt 0) {
-        $baseNames = @($partCandidates | ForEach-Object {
-            if ($_.Name -match '^(?<base>.+)\.part\d+\.b64$') { $Matches['base'] }
+        $prefixes = @($partCandidates | ForEach-Object {
+            if ($_.Name -match '^(?<prefix>.+)_\d{4,}\.dat$') { $Matches['prefix'] }
         } | Select-Object -Unique)
-        if ($baseNames.Count -gt 1) {
-            throw "Directory '$resolvedInput' contains parts for multiple files ($($baseNames -join ', ')). Please pass a specific .part0001.b64 file."
+        if ($prefixes.Count -gt 1) {
+            throw "Directory '$resolvedInput' contains parts for multiple prefixes ($($prefixes -join ', ')). Please pass a specific _0001.dat file."
         }
         $firstCandidate = $partCandidates | Sort-Object {
-            if ($_.Name -match '\.part(?<num>\d+)\.b64$') { [int]$Matches['num'] } else { 0 }
+            if ($_.Name -match '_(?<num>\d{4,})\.dat$') { [int]$Matches['num'] } else { 0 }
         } | Select-Object -First 1
         $resolvedInput = $firstCandidate.FullName
         $inputItem = $firstCandidate
     }
     else {
-        $singleCandidates = @(Get-ChildItem -LiteralPath $resolvedInput -File | Where-Object { $_.Name -match '\.b64$' })
+        $singleCandidates = @(Get-ChildItem -LiteralPath $resolvedInput -File | Where-Object { $_.Name -match '\.dat$' })
         if ($singleCandidates.Count -eq 1) {
             $resolvedInput = $singleCandidates[0].FullName
             $inputItem = $singleCandidates[0]
         }
         elseif ($singleCandidates.Count -gt 1) {
-            throw "Directory '$resolvedInput' contains multiple .b64 files. Please pass a specific .b64 file."
+            throw "Directory '$resolvedInput' contains multiple .dat files. Please pass a specific .dat file."
         }
         else {
-            throw "No .partXXXX.b64 or .b64 files found in directory '$resolvedInput'."
+            throw "No .dat files found in directory '$resolvedInput'."
         }
     }
 }
@@ -95,7 +137,7 @@ $manifest = $null
 $partPaths = New-Object System.Collections.Generic.List[string]
 $defaultFileName = $null
 
-if ($inputItem.Name -match '\.b64\.meta\.json$') {
+if ($inputItem.Name -match '\.meta\.json$') {
     $manifest = Get-Content -LiteralPath $resolvedInput -Raw -Encoding UTF8 | ConvertFrom-Json
     $defaultFileName = $manifest.OriginalFileName
     foreach ($partName in $manifest.Parts) {
@@ -106,12 +148,11 @@ if ($inputItem.Name -match '\.b64\.meta\.json$') {
         $partPaths.Add($p)
     }
 }
-elseif ($inputItem.Name -match '^(?<base>.+)\.part(?<num>\d+)\.b64$') {
-    $baseName = $Matches['base']
-    $defaultFileName = $baseName
+elseif ($inputItem.Name -match '^(?<prefix>.+)_(?<num>\d{4,})\.dat$') {
+    $prefix = $Matches['prefix']
+    $defaultFileName = "{0}_restored.bin" -f $prefix
 
-    # Optional: use companion manifest if present for SHA-256 verification
-    $possibleManifest = Join-Path -Path $inputDir -ChildPath "$baseName.b64.meta.json"
+    $possibleManifest = Join-Path -Path $inputDir -ChildPath "$prefix.meta.json"
     if (Test-Path -LiteralPath $possibleManifest) {
         $manifest = Get-Content -LiteralPath $possibleManifest -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($manifest.OriginalFileName) {
@@ -119,30 +160,29 @@ elseif ($inputItem.Name -match '^(?<base>.+)\.part(?<num>\d+)\.b64$') {
         }
     }
 
-    $escapedBase = [regex]::Escape($baseName)
+    $escapedPrefix = [regex]::Escape($prefix)
     $matchingParts = @(Get-ChildItem -LiteralPath $inputDir -File |
-        Where-Object { $_.Name -match "^$escapedBase\.part(?<num>\d+)\.b64$" } |
+        Where-Object { $_.Name -match "^$escapedPrefix`_(?<num>\d{4,})\.dat$" } |
         Sort-Object {
-            if ($_.Name -match '\.part(?<num>\d+)\.b64$') { [int]$Matches['num'] } else { 0 }
+            if ($_.Name -match '_(?<num>\d{4,})\.dat$') { [int]$Matches['num'] } else { 0 }
         })
 
-    # Verify contiguous part numbering starting at 1 (e.g. part0001..partNNNN)
     for ($idx = 0; $idx -lt $matchingParts.Count; $idx++) {
         $expectedNum = $idx + 1
-        if ($matchingParts[$idx].Name -match '\.part(?<num>\d+)\.b64$') {
+        if ($matchingParts[$idx].Name -match '_(?<num>\d{4,})\.dat$') {
             $actualNum = [int]$Matches['num']
             if ($actualNum -ne $expectedNum) {
-                throw "Missing part $($expectedNum) for '$baseName' (found part $actualNum instead of $expectedNum)."
+                throw "Missing part $expectedNum for '$prefix' (found part $actualNum instead of $expectedNum)."
             }
         }
         $partPaths.Add($matchingParts[$idx].FullName)
     }
 }
-elseif ($inputItem.Name -match '^(?<base>.+)\.b64$') {
-    $baseName = $Matches['base']
-    $defaultFileName = $baseName
+elseif ($inputItem.Name -match '^(?<prefix>.+)\.dat$') {
+    $prefix = $Matches['prefix']
+    $defaultFileName = "{0}_restored.bin" -f $prefix
 
-    $possibleManifest = Join-Path -Path $inputDir -ChildPath "$baseName.b64.meta.json"
+    $possibleManifest = Join-Path -Path $inputDir -ChildPath "$prefix.meta.json"
     if (Test-Path -LiteralPath $possibleManifest) {
         $manifest = Get-Content -LiteralPath $possibleManifest -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($manifest.OriginalFileName) {
@@ -153,11 +193,11 @@ elseif ($inputItem.Name -match '^(?<base>.+)\.b64$') {
     $partPaths.Add($resolvedInput)
 }
 else {
-    throw "Unrecognized input file '$($inputItem.Name)'. Expected .b64.meta.json, .partXXXX.b64, or .b64."
+    throw "Unrecognized input file '$($inputItem.Name)'. Expected *_NNNN.dat, *.dat, or *.meta.json."
 }
 
 if ($partPaths.Count -eq 0) {
-    throw "No Base64 part files found to decode."
+    throw "No part files found to decode."
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputFile)) {
@@ -179,20 +219,54 @@ if ((Test-Path -LiteralPath $OutputFile) -and (-not $Force)) {
     throw "Output file '$OutputFile' already exists. Use -Force to overwrite."
 }
 
-[long]$totalB64Bytes = 0L
+[long]$totalEncodedBytes = 0L
 foreach ($p in $partPaths) {
-    $totalB64Bytes += (Get-Item -LiteralPath $p).Length
+    $totalEncodedBytes += (Get-Item -LiteralPath $p).Length
 }
 
 $bufferSize = 1048576 # 1 MB read buffer
-$buffer = New-Object byte[] $bufferSize
+$readBuffer = New-Object byte[] $bufferSize
+$asciiEncoding = [System.Text.Encoding]::ASCII
+$carryOver = ""
+$headerBuffer = New-Object byte[] 24
+$headerCollected = 0
+$headerParsed = $false
+[uint64[]]$cipherState = @(0UL, 0UL, 0UL, 0UL)
+
 [long]$bytesProcessed = 0L
 [long]$lastProgressBytes = 0L
-
 $outStream = $null
-$b64Transform = $null
-$cryptoStream = $null
 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+
+function Process-DecodedBytes {
+    param([byte[]]$Decoded)
+
+    if ($Decoded.Length -eq 0) { return }
+
+    $offset = 0
+    if (-not $script:headerParsed) {
+        $needed = 24 - $script:headerCollected
+        $toCopy = [math]::Min($needed, $Decoded.Length)
+        [System.Array]::Copy($Decoded, 0, $script:headerBuffer, $script:headerCollected, $toCopy)
+        $script:headerCollected += $toCopy
+        $offset += $toCopy
+
+        if ($script:headerCollected -eq 24) {
+            $script:cipherState[0] = [System.BitConverter]::ToUInt64($script:headerBuffer, 0)
+            $script:cipherState[1] = [System.BitConverter]::ToUInt64($script:headerBuffer, 8)
+            if ($script:cipherState[0] -eq 0 -and $script:cipherState[1] -eq 0) {
+                $script:cipherState[0] = 1
+            }
+            $script:headerParsed = $true
+        }
+    }
+
+    $remaining = $Decoded.Length - $offset
+    if ($remaining -gt 0) {
+        [FileStreamObfuscator]::Transform($Decoded, $offset, $remaining, $script:cipherState)
+        $script:outStream.Write($Decoded, $offset, $remaining)
+    }
+}
 
 try {
     $outStream = [System.IO.FileStream]::new(
@@ -201,16 +275,6 @@ try {
         [System.IO.FileAccess]::Write,
         [System.IO.FileShare]::None,
         1048576
-    )
-
-    $b64Transform = [System.Security.Cryptography.FromBase64Transform]::new(
-        [System.Security.Cryptography.FromBase64TransformMode]::IgnoreWhiteSpaces
-    )
-
-    $cryptoStream = [System.Security.Cryptography.CryptoStream]::new(
-        $outStream,
-        $b64Transform,
-        [System.Security.Cryptography.CryptoStreamMode]::Write
     )
 
     for ($i = 0; $i -lt $partPaths.Count; $i++) {
@@ -227,20 +291,32 @@ try {
             )
 
             while ($true) {
-                $read = $partStream.Read($buffer, 0, $buffer.Length)
+                $read = $partStream.Read($readBuffer, 0, $readBuffer.Length)
                 if ($read -eq 0) {
                     break
                 }
 
-                $cryptoStream.Write($buffer, 0, $read)
-                $bytesProcessed += $read
+                $chunkStr = $carryOver + $asciiEncoding.GetString($readBuffer, 0, $read)
+                $chunkStr = $chunkStr -replace '\s+', ''
 
-                if (($bytesProcessed - $lastProgressBytes) -ge (10 * 1024 * 1024) -or $bytesProcessed -eq $totalB64Bytes) {
+                $alignedLen = $chunkStr.Length - ($chunkStr.Length % 4)
+                if ($alignedLen -gt 0) {
+                    $toDecode = $chunkStr.Substring(0, $alignedLen)
+                    $carryOver = $chunkStr.Substring($alignedLen)
+                    $decodedBytes = [System.Convert]::FromBase64String($toDecode)
+                    Process-DecodedBytes -Decoded $decodedBytes
+                }
+                else {
+                    $carryOver = $chunkStr
+                }
+
+                $bytesProcessed += $read
+                if (($bytesProcessed - $lastProgressBytes) -ge (10 * 1024 * 1024) -or $bytesProcessed -eq $totalEncodedBytes) {
                     $lastProgressBytes = $bytesProcessed
-                    $pct = if ($totalB64Bytes -gt 0) { [int](($bytesProcessed * 100) / $totalB64Bytes) } else { 100 }
+                    $pct = if ($totalEncodedBytes -gt 0) { [int](($bytesProcessed * 100) / $totalEncodedBytes) } else { 100 }
                     $mbDone = [math]::Round($bytesProcessed / 1MB, 2)
-                    $mbTotal = [math]::Round($totalB64Bytes / 1MB, 2)
-                    Write-Progress -Activity "Decoding Base64 to '$OutputFile'" -Status "$mbDone MB / $mbTotal MB ($pct%) - Part $($i + 1)/$($partPaths.Count)" -PercentComplete $pct
+                    $mbTotal = [math]::Round($totalEncodedBytes / 1MB, 2)
+                    Write-Progress -Activity "Decoding & restoring '$OutputFile'" -Status "$mbDone MB / $mbTotal MB ($pct%) - Part $($i + 1)/$($partPaths.Count)" -PercentComplete $pct
                 }
             }
         }
@@ -249,13 +325,19 @@ try {
         }
     }
 
-    $cryptoStream.FlushFinalBlock()
+    if ($carryOver.Length -gt 0) {
+        $decodedTail = [System.Convert]::FromBase64String($carryOver)
+        Process-DecodedBytes -Decoded $decodedTail
+    }
+
+    if (-not $headerParsed) {
+        throw "Invalid or truncated encoded stream: missing 24-byte header."
+    }
+
     $outStream.Flush()
-    Write-Progress -Activity "Decoding Base64 to '$OutputFile'" -Completed
+    Write-Progress -Activity "Decoding & restoring '$OutputFile'" -Completed
 }
 finally {
-    if ($null -ne $cryptoStream) { $cryptoStream.Dispose() }
-    if ($null -ne $b64Transform) { $b64Transform.Dispose() }
     if ($null -ne $outStream) { $outStream.Dispose() }
 }
 
